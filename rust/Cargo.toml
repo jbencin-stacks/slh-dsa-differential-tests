@@ -1,0 +1,21 @@
+[package]
+name = "slh-dsa-test-adapter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+slh-dsa = "=0.2.0"
+# `acvp-internal` exposes slh_sign_internal and slh_verify_internal for the NIST internal-interface vectors.
+fips205 = { version = "=0.5.0", features = ["acvp-internal"] }
+hex = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Digests for HashSLH-DSA: fips205 signs a caller-computed PH(M).
+sha2 = "0.10"
+sha3 = "0.10"
+
+[profile.release]
+opt-level = 3

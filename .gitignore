@@ -1,0 +1,38 @@
+# Dependencies, virtual environments, and language caches
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Native adapters and compiler output
+/go/circl-adapter
+/c/openssl-adapter
+target/
+debug/
+*.o
+*.pdb
+*.dSYM/
+*.rs.bk
+mutants.out*/
+rustc-ice-*.txt
+
+# Local campaigns and diagnostic output
+/runs/
+/results/
+/.local-runs/
+*.log
+*.log.gz
+*.log.[0-9]*
+
+# Local configuration and editor files
+.env
+.env.*
+!.env.example
+!.env.sample
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
