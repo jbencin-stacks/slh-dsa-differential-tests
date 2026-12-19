@@ -18,6 +18,8 @@ const flipLastBit = encoded => encoded.slice(0, -1) + (parseInt(encoded.at(-1), 
 const requestFaults = {
   // Hedged signing that silently falls back to deterministic signing.
   'sign-ignores-rnd': ({ rnd, ...r }) => (r.op === 'sign' ? r : { ...r, rnd }),
+  // A request for randomness from the library's own source is signed deterministically.
+  'sign-ignores-own-rng': ({ rng, ...r }) => r,
   // A context one byte too long is cut to the limit where FIPS 205 requires a rejection.
   'accepts-long-context': r => ((r.context ?? '').length > 510 ? { ...r, context: r.context.slice(0, 510) } : r),
   // Bytes after a well-formed signature are ignored.

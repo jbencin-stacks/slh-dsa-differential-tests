@@ -76,17 +76,23 @@ static json_object *unsupported(const char *what) {
     return answer;
 }
 
-// Generate the key pair from SK.seed || SK.prf || PK.seed with the provider's test-only seed parameter.
+// Generate the key pair from SK.seed || SK.prf || PK.seed with the provider's test-only seed parameter,
+// or from the provider's own random source when the request has no seed. Returns NULL when the
+// provider refuses a seed that is not 3n bytes.
 static EVP_PKEY *derive_key(const char *algorithm, size_t n, json_object *request) {
-    bytes seed = field(request, "seed", 1);
-    if (seed.len != 3 * n) fail("seed must be 3n bytes");
+    int seeded = json_object_object_get(request, "seed") != NULL;
+    bytes seed = field(request, "seed", 0);
     OSSL_PARAM params[] = {
         OSSL_PARAM_octet_string(OSSL_PKEY_PARAM_SLH_DSA_SEED, seed.data, seed.len), OSSL_PARAM_END
     };
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(NULL, algorithm, NULL);
     EVP_PKEY *key = NULL;
-    if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0 || EVP_PKEY_CTX_set_params(ctx, params) <= 0 ||
-        EVP_PKEY_generate(ctx, &key) <= 0) fail("seeded key generation");
+    if (!ctx || EVP_PKEY_keygen_init(ctx) <= 0) fail("key generation init");
+    if ((seeded && EVP_PKEY_CTX_set_params(ctx, params) <= 0) || EVP_PKEY_generate(ctx, &key) <= 0) {
+        if (!seeded || seed.len == 3 * n) fail("key generation");
+        ERR_clear_error();
+        key = NULL;
+    }
     EVP_PKEY_CTX_free(ctx);
     OPENSSL_free(seed.data);
     return key;
@@ -95,6 +101,7 @@ static EVP_PKEY *derive_key(const char *algorithm, size_t n, json_object *reques
 // Answer a key generation request with both encoded keys.
 static json_object *keygen_request(const char *algorithm, size_t n, json_object *request) {
     EVP_PKEY *key = derive_key(algorithm, n, request);
+    if (!key) return NULL;
     json_object *answer = json_object_new_object();
     json_object_object_add(answer, "pk", export_key(key, OSSL_PKEY_PARAM_PUB_KEY));
     json_object_object_add(answer, "sk", export_key(key, OSSL_PKEY_PARAM_PRIV_KEY));
@@ -120,7 +127,8 @@ static EVP_PKEY *import_key(const char *algorithm, json_object *request) {
     return key;
 }
 
-// Derive or import the key and exercise deterministic or fixed-randomness signing.
+// Derive or import the key and sign: deterministically, with the request's addrnd, or with addrnd
+// from the provider's own random source.
 static json_object *sign_request(const char *algorithm, size_t n, json_object *request, bytes msg,
                                  bytes ctx, int internal) {
     int seeded = json_object_object_get(request, "seed") != NULL;
@@ -136,22 +144,31 @@ static json_object *sign_request(const char *algorithm, size_t n, json_object *r
         OSSL_PARAM_int(OSSL_SIGNATURE_PARAM_MESSAGE_ENCODING, &encoding),
         OSSL_PARAM_int(OSSL_SIGNATURE_PARAM_DETERMINISTIC, &deterministic), OSSL_PARAM_END
     };
-    if (json_object_object_get(request, "rnd")) {
+    json_object *rng = json_object_object_get(request, "rng");
+    int supplied = json_object_object_get(request, "rnd") != NULL;
+    if (rng && (supplied || strcmp(json_object_get_string(rng), "library"))) fail("expected rng \"library\" without rnd");
+    if (supplied) {
         rnd = field(request, "rnd", 1);
-        if (rnd.len != n) fail("rnd must be n bytes");
         params[2] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_TEST_ENTROPY, rnd.data, rnd.len);
     }
+    // Hedged signing without test entropy draws addrnd from the provider's random source.
+    if (rng) deterministic = 0;
+    // Only a context over 255 bytes or addrnd that is not n bytes may be refused.
+    int refusable = ctx.len > 255 || (supplied && rnd.len != n);
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     if (!md) fail("sign context allocation");
     json_object *answer = NULL;
+    size_t len = 0;
+    unsigned char *sig = NULL;
     if (EVP_DigestSignInit_ex(md, NULL, NULL, NULL, NULL, key, params) <= 0) {
-        if (ctx.len <= 255) fail("sign init");
+        if (!refusable) fail("sign init");
         ERR_clear_error();
+    } else if (EVP_DigestSign(md, NULL, &len, msg.data, msg.len) <= 0 || !(sig = OPENSSL_malloc(len)) ||
+               EVP_DigestSign(md, sig, &len, msg.data, msg.len) <= 0) {
+        if (!refusable) fail("sign");
+        ERR_clear_error();
+        OPENSSL_free(sig);
     } else {
-        size_t len = 0;
-        if (EVP_DigestSign(md, NULL, &len, msg.data, msg.len) <= 0) fail("signature size");
-        unsigned char *sig = OPENSSL_malloc(len);
-        if (!sig || EVP_DigestSign(md, sig, &len, msg.data, msg.len) <= 0) fail("sign");
         answer = json_object_new_object();
         json_object_object_add(answer, "pk", export_key(key, OSSL_PKEY_PARAM_PUB_KEY));
         json_object_object_add(answer, "sk", export_key(key, OSSL_PKEY_PARAM_PRIV_KEY));

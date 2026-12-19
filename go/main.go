@@ -21,14 +21,20 @@ import (
 
 // request carries hex-encoded FIPS 205 inputs for one operation. Absent optional fields stay nil.
 type request struct {
-	Op, Message, Context, Pk, Sig string
-	Seed, Sk, Rnd, Ph, Interface  *string
+	Op, Message, Context, Pk, Sig     string
+	Seed, Sk, Rnd, Rng, Ph, Interface *string
 }
 
 // unsupported is the answer for a request that CIRCL has no public interface for.
 type unsupported struct {
 	Unsupported string `json:"unsupported"`
 }
+
+// CIRCL reads key seeds and addrnd from a caller's random source, n bytes at a time.
+var (
+	fixedLength = unsupported{"randomness of another length"}
+	callerRng   = unsupported{"library-drawn randomness: the caller supplies the random source"}
+)
 
 // must propagates adapter errors to the parent via a nonzero exit.
 func must[T any](value T, err error) T {
@@ -76,7 +82,14 @@ func keygen(id slhdsa.ID, encoded string) slhdsa.PrivateKey {
 
 // run uses CIRCL's exported key generation, signing and verification functions.
 func run(id slhdsa.ID, r request) any {
+	n := id.Scheme().PublicKeySize() / 2
 	if r.Op == "keygen" {
+		if r.Seed == nil {
+			return callerRng
+		}
+		if len(*r.Seed) != 6*n {
+			return fixedLength
+		}
 		sk := keygen(id, *r.Seed)
 		return map[string]string{
 			"pk": hex.EncodeToString(must(sk.PublicKey().MarshalBinary())),
@@ -92,9 +105,14 @@ func run(id slhdsa.ID, r request) any {
 		return unsupported{"pre-hash function"}
 	}
 	context := must(hex.DecodeString(r.Context))
-	n := id.Scheme().PublicKeySize() / 2
 	switch r.Op {
 	case "sign":
+		if r.Rng != nil {
+			return callerRng
+		}
+		if r.Rnd != nil && len(*r.Rnd) != 2*n {
+			return fixedLength
+		}
 		var sk slhdsa.PrivateKey
 		switch {
 		case r.Seed != nil && r.Sk == nil:
@@ -112,9 +130,6 @@ func run(id slhdsa.ID, r request) any {
 		if r.Rnd != nil {
 			// SignRandomized reads addrnd from its random source.
 			rnd := bytes.NewReader(must(hex.DecodeString(*r.Rnd)))
-			if rnd.Len() != n {
-				panic("rnd must be n bytes")
-			}
 			sig, err = slhdsa.SignRandomized(&sk, rnd, msg, context)
 			if rnd.Len() != 0 {
 				panic("hedged signing did not draw the supplied randomness")

@@ -6,6 +6,7 @@
     "test": "node suite.mjs",
     "build": "npm run build:rust && npm run build:go && npm run build:c",
     "build:rust": "cargo build --locked --release --manifest-path rust/Cargo.toml --target-dir rust/target",
+    "build:rust:checked": "cargo build --locked --profile checked --manifest-path rust/Cargo.toml --target-dir rust/target",
     "build:go": "cd go && go build -mod=readonly -o circl-adapter .",
     "build:c": "cc -std=c11 -O2 -Wall -Wextra c/openssl_adapter.c $(pkg-config --cflags --libs libcrypto json-c) -o c/openssl-adapter",
     "selftest": "node scripts/selftest.mjs",

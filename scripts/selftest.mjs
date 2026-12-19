@@ -8,13 +8,21 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-// Each defect with a phrase that its report must contain.
+// Each defect with the phrases that its reports must contain, one for each check that has to catch it.
 const faults = {
   'sign-flips-bit': 'backends disagree',
   'sign-flips-bit-rarely': 'backends disagree',
-  'sign-ignores-rnd': 'hedged signing from the secret key sig: backends disagree',
+  'sign-ignores-rnd': ['hedged signing from the secret key sig: backends disagree',
+    'signing randomness one byte short: candidate answer: expected a refusal'],
+  'sign-ignores-own-rng': 'candidate hedged signing from its own randomness: expected an R other than the deterministic one',
   'wrong-public-key': 'key pair pk: expected',
-  'verify-accepts-all': 'candidate changed R: expected false, got true',
+  'verify-accepts-all': ['candidate changed R: expected false, got true',
+    'candidate signature with a changed bit in element 0, R: expected false, got true',
+    'authentication path: expected false, got true',
+    'candidate signature and public key of SLH-DSA-',
+    'candidate HashSLH-DSA signature with a changed context: expected false, got true',
+    'candidate HashSLH-DSA signature under another pre-hash function',
+    'candidate internal-interface signature with a changed PK.root: expected false, got true'],
   'verify-rejects-all': 'candidate deterministic signature: expected true, got false',
   'verify-ignores-trailing-bytes': 'candidate signature with an added byte: expected false, got true',
   'accepts-long-context': 'candidate answer: expected a refusal (null)',
@@ -33,10 +41,14 @@ function suite(fault) {
 const control = suite('none');
 assert.equal(control.status, 0, `the control run without a defect must pass\n${control.output}`);
 console.log(`control: passed without a planted defect`);
-for (const [fault, phrase] of Object.entries(faults)) {
+for (const [fault, expected] of Object.entries(faults)) {
   const { status, reports, output } = suite(fault);
   assert.equal(status, 1, `${fault}: the suite must exit 1\n${output}`);
-  assert.ok(reports.some(line => line.includes(phrase)), `${fault}: no report contains "${phrase}"\n${reports.slice(0, 20).join('\n')}`);
+  const phrases = [expected].flat();
+  for (const phrase of phrases) {
+    assert.ok(reports.some(line => line.includes(phrase)), `${fault}: no report contains "${phrase}"\n${reports.slice(0, 20).join('\n')}`);
+  }
+  const [phrase] = phrases;
   // Every report must point at the candidate, never at a sound backend.
   const misplaced = reports.filter(line => !line.includes('candidate'));
   assert.deepEqual(misplaced, [], `${fault}: reports that do not name the candidate`);

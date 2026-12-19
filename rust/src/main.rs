@@ -42,6 +42,19 @@ struct Input {
     interface: Interface,
 }
 
+/// Where hedged signing takes addrnd from when the request supplies none.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Rng {
+    /// The random source that the library itself opens.
+    Library,
+}
+
+/// Both crates take randomness from a caller's random source in places, which fixes its length.
+const FIXED_LENGTH: &str = "randomness of another length";
+/// RustCrypto opens no random source of its own.
+const CALLER_RNG: &str = "library-drawn randomness: the caller supplies the random source";
+
 /// A hex-encoded octet string of a length that the parameter set decides.
 #[derive(Deserialize)]
 struct Bytes(#[serde(with = "hex::serde")] Vec<u8>);
@@ -50,10 +63,10 @@ struct Bytes(#[serde(with = "hex::serde")] Vec<u8>);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 enum Request {
-    /// Derive the key pair with slh_keygen_internal.
+    /// Derive the key pair with slh_keygen_internal, or generate one from the library's own random source.
     Keygen {
-        /// SK.seed || SK.prf || PK.seed.
-        seed: Bytes,
+        /// SK.seed || SK.prf || PK.seed. Without it the library draws them itself.
+        seed: Option<Bytes>,
     },
     /// Derive or import the key pair, then sign the supplied input.
     Sign {
@@ -63,6 +76,8 @@ enum Request {
         sk: Option<Bytes>,
         /// Supplied n bytes select hedged signing with this value as addrnd.
         rnd: Option<Bytes>,
+        /// `library` selects hedged signing with addrnd from the library's own random source.
+        rng: Option<Rng>,
         /// Message, context and framing.
         #[serde(flatten)]
         input: Input,
@@ -130,7 +145,7 @@ fn parts(message: &[u8]) -> [&[u8]; 3] {
 
 /// Derive a RustCrypto signing key from SK.seed || SK.prf || PK.seed.
 fn rustcrypto_keygen<P: ParameterSet>(seed: &[u8], traits: bool) -> SigningKey<P> {
-    assert!(seed.len() % 3 == 0, "seed must be 3n bytes");
+    assert!(seed.len() % 3 == 0, "seed must be three equal parts");
     if traits {
         // The public constructor draws SK.seed, SK.prf and PK.seed from its random source, in that order.
         let mut rng = TraitRng(seed);
@@ -148,15 +163,29 @@ fn rustcrypto_keygen<P: ParameterSet>(seed: &[u8], traits: bool) -> SigningKey<P
 /// Without `traits`, requests use the inherent methods that take a context and optional randomness.
 /// With `traits`, keys come from the public RNG constructor, and requests with an empty context go
 /// through the `signature` crate's multipart traits with the message split into three parts.
-fn rustcrypto<P: ParameterSet>(request: Request, traits: bool) -> Value {
+///
+/// Seeds and randomness of a wrong length reach the inherent methods as they are, to show what the
+/// library does with them. The traits draw n bytes from a random source, so they cannot be given any.
+fn rustcrypto<P: ParameterSet>(request: Request, traits: bool, n: usize) -> Value {
     match request {
-        Request::Keygen { seed: Bytes(seed) } => {
+        Request::Keygen { seed: None } => unsupported(CALLER_RNG),
+        Request::Keygen { seed: Some(Bytes(seed)) } => {
+            if traits && seed.len() != 3 * n {
+                return unsupported(FIXED_LENGTH);
+            }
             let key = rustcrypto_keygen::<P>(&seed, traits);
             keys(key.verifying_key().to_bytes(), key.to_bytes())
         }
-        Request::Sign { seed, sk, rnd, input } => {
+        Request::Sign { seed, sk, rnd, rng, input } => {
             if input.ph.is_some() {
                 return unsupported("HashSLH-DSA");
+            }
+            if rng.is_some() {
+                return unsupported(CALLER_RNG);
+            }
+            let rnd = rnd.map(|Bytes(rnd)| rnd);
+            if traits && rnd.as_ref().is_some_and(|rnd| rnd.len() != n) {
+                return unsupported(FIXED_LENGTH);
             }
             let key = match (seed, sk) {
                 (Some(Bytes(seed)), None) => rustcrypto_keygen::<P>(&seed, traits),
@@ -167,9 +196,6 @@ fn rustcrypto<P: ParameterSet>(request: Request, traits: bool) -> Value {
                 _ => panic!("expected exactly one of seed and sk"),
             };
             let encoded = key.to_bytes();
-            let rnd = rnd.map(|Bytes(rnd)| rnd);
-            // The library unwraps the conversion of opt_rand to n bytes.
-            assert!(rnd.as_ref().is_none_or(|rnd| rnd.len() * 4 == encoded.len()), "rnd must be n bytes");
             let message: &[&[u8]] = if traits { &parts(&input.message) } else { &[&input.message] };
             let sig = if input.interface == Interface::Internal {
                 assert!(input.context.is_empty(), "the internal interface takes no context");
@@ -280,11 +306,22 @@ macro_rules! fips205_request {
             KG::keygen_from_seed(&part(0), &part(1), &part(2))
         };
         match $request {
-            Request::Keygen { seed: Bytes(seed) } => {
+            Request::Keygen { seed: None } => {
+                // The default-rng feature draws the three seeds from the operating system.
+                let (pk, sk) = KG::try_keygen().unwrap_or_else(|err| panic!("key generation failed: {err}"));
+                keys(pk.into_bytes(), sk.into_bytes())
+            }
+            // Key generation takes three arrays of n bytes.
+            Request::Keygen { seed: Some(Bytes(seed)) } if seed.len() != 3 * N => unsupported(FIXED_LENGTH),
+            Request::Keygen { seed: Some(Bytes(seed)) } => {
                 let (pk, sk) = keygen(&seed);
                 keys(pk.into_bytes(), sk.into_bytes())
             }
-            Request::Sign { seed, sk, rnd, input } => 'sign: {
+            Request::Sign { seed, sk, rnd, rng, input } => 'sign: {
+                // Signing draws addrnd as n bytes from a random source.
+                if rnd.as_ref().is_some_and(|Bytes(rnd)| rnd.len() != N) {
+                    break 'sign unsupported(FIXED_LENGTH);
+                }
                 let key = match (seed, sk) {
                     (Some(Bytes(seed)), None) => keygen(&seed).1,
                     (None, Some(Bytes(sk))) => {
@@ -300,19 +337,28 @@ macro_rules! fips205_request {
                     _ => panic!("expected exactly one of seed and sk"),
                 };
                 let hedged = rnd.is_some();
-                let mut rng = VectorRng(rnd.map(|Bytes(rnd)| {
-                    assert!(rnd.len() == N, "rnd must be n bytes");
-                    rnd
-                }));
+                let own = rng.is_some();
+                assert!(!(own && hedged), "expected at most one of rnd and rng");
+                let mut rng = VectorRng(rnd.map(|Bytes(rnd)| rnd));
                 let result = if input.interface == Interface::Internal {
                     assert!(input.context.is_empty(), "the internal interface takes no context");
+                    if own {
+                        break 'sign unsupported("library-drawn randomness on the internal interface");
+                    }
                     #[allow(deprecated)]
                     key.sign_internal(&mut rng, &input.message, hedged)
                 } else if let Some(name) = &input.ph {
                     let Some((digest, oid)) = pre_hash(name, &input.message) else {
                         break 'sign unsupported("pre-hash function");
                     };
-                    key.try_hash_sign_with_rng(&mut rng, &digest, &input.context, &oid, hedged)
+                    if own {
+                        key.try_hash_sign(&digest, &input.context, &oid, true)
+                    } else {
+                        key.try_hash_sign_with_rng(&mut rng, &digest, &input.context, &oid, hedged)
+                    }
+                } else if own {
+                    // The default-rng feature draws addrnd from the operating system.
+                    key.try_sign(&input.message, &input.context, true)
                 } else {
                     key.try_sign_with_rng(&mut rng, &input.message, &input.context, hedged)
                 };
@@ -356,19 +402,25 @@ fn answer(backend: &str, set: &str, request: Request) -> Value {
     // RustCrypto is reached through two API surfaces. See `rustcrypto`.
     const RC: &str = "rustcrypto";
     let traits = backend == "rustcrypto-traits";
+    let n = match set.get(set.len().saturating_sub(4)..set.len().saturating_sub(1)) {
+        Some("128") => 16,
+        Some("192") => 24,
+        Some("256") => 32,
+        _ => panic!("unknown parameter set"),
+    };
     match (if traits { RC } else { backend }, set) {
-        (RC, "SLH-DSA-SHA2-128s") => rustcrypto::<slh_dsa::Sha2_128s>(request, traits),
-        (RC, "SLH-DSA-SHA2-128f") => rustcrypto::<slh_dsa::Sha2_128f>(request, traits),
-        (RC, "SLH-DSA-SHA2-192s") => rustcrypto::<slh_dsa::Sha2_192s>(request, traits),
-        (RC, "SLH-DSA-SHA2-192f") => rustcrypto::<slh_dsa::Sha2_192f>(request, traits),
-        (RC, "SLH-DSA-SHA2-256s") => rustcrypto::<slh_dsa::Sha2_256s>(request, traits),
-        (RC, "SLH-DSA-SHA2-256f") => rustcrypto::<slh_dsa::Sha2_256f>(request, traits),
-        (RC, "SLH-DSA-SHAKE-128s") => rustcrypto::<slh_dsa::Shake128s>(request, traits),
-        (RC, "SLH-DSA-SHAKE-128f") => rustcrypto::<slh_dsa::Shake128f>(request, traits),
-        (RC, "SLH-DSA-SHAKE-192s") => rustcrypto::<slh_dsa::Shake192s>(request, traits),
-        (RC, "SLH-DSA-SHAKE-192f") => rustcrypto::<slh_dsa::Shake192f>(request, traits),
-        (RC, "SLH-DSA-SHAKE-256s") => rustcrypto::<slh_dsa::Shake256s>(request, traits),
-        (RC, "SLH-DSA-SHAKE-256f") => rustcrypto::<slh_dsa::Shake256f>(request, traits),
+        (RC, "SLH-DSA-SHA2-128s") => rustcrypto::<slh_dsa::Sha2_128s>(request, traits, n),
+        (RC, "SLH-DSA-SHA2-128f") => rustcrypto::<slh_dsa::Sha2_128f>(request, traits, n),
+        (RC, "SLH-DSA-SHA2-192s") => rustcrypto::<slh_dsa::Sha2_192s>(request, traits, n),
+        (RC, "SLH-DSA-SHA2-192f") => rustcrypto::<slh_dsa::Sha2_192f>(request, traits, n),
+        (RC, "SLH-DSA-SHA2-256s") => rustcrypto::<slh_dsa::Sha2_256s>(request, traits, n),
+        (RC, "SLH-DSA-SHA2-256f") => rustcrypto::<slh_dsa::Sha2_256f>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-128s") => rustcrypto::<slh_dsa::Shake128s>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-128f") => rustcrypto::<slh_dsa::Shake128f>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-192s") => rustcrypto::<slh_dsa::Shake192s>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-192f") => rustcrypto::<slh_dsa::Shake192f>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-256s") => rustcrypto::<slh_dsa::Shake256s>(request, traits, n),
+        (RC, "SLH-DSA-SHAKE-256f") => rustcrypto::<slh_dsa::Shake256f>(request, traits, n),
         ("fips205", "SLH-DSA-SHA2-128s") => fips205_request!(slh_dsa_sha2_128s, request),
         ("fips205", "SLH-DSA-SHA2-128f") => fips205_request!(slh_dsa_sha2_128f, request),
         ("fips205", "SLH-DSA-SHA2-192s") => fips205_request!(slh_dsa_sha2_192s, request),

@@ -19,3 +19,10 @@ sha3 = "0.10"
 
 [profile.release]
 opt-level = 3
+
+# The release build with the integer-overflow checks and debug assertions that it leaves out. Arithmetic
+# that wraps silently in a release build panics here. Build with `npm run build:rust:checked`.
+[profile.checked]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true

@@ -29,7 +29,19 @@ class Coins:
 
 
 # The library draws key seeds and addrnd from secrets.token_bytes and takes neither as an argument.
+library_rng = slhdsa.lowlevel.slhdsa.token_bytes
 coins = slhdsa.lowlevel.slhdsa.token_bytes = Coins()
+# The library asks for n bytes at a time, so a request cannot give it randomness of another length.
+FIXED_LENGTH = {"unsupported": "randomness of another length"}
+
+
+def own_randomness(call):
+    """Run one library call with the library's own random source in place of the queued octets."""
+    slhdsa.lowlevel.slhdsa.token_bytes = library_rng
+    try:
+        return call()
+    finally:
+        slhdsa.lowlevel.slhdsa.token_bytes = coins
 
 # Pre-hash functions in the library's own OID table, with the XOF output lengths of FIPS 205 section 10.2.2.
 PRE_HASHES = {
@@ -83,7 +95,12 @@ def secret_key(par, request):
 def run(par, request):
     """Use the public SecretKey and PublicKey API with raw binary messages and contexts."""
     if request["op"] == "keygen":
-        sk = keygen(par, request["seed"])
+        if "seed" not in request:
+            sk = own_randomness(lambda: slhdsa.KeyPair.gen(par)).sec
+        elif len(request["seed"]) != 6 * par.n:
+            return FIXED_LENGTH
+        else:
+            sk = keygen(par, request["seed"])
         return {"pk": sk.pubkey.digest().hex(), "sk": sk.digest().hex()}
     message = bytes.fromhex(request["message"])
     context = bytes.fromhex(request.get("context", ""))
@@ -100,16 +117,24 @@ def run(par, request):
         sk = secret_key(par, request)
         if sk is None:
             return None
-        randomize = "rnd" in request
-        if randomize:
+        own = "rng" in request
+        if own and (request["rng"] != "library" or "rnd" in request):
+            raise ValueError('expected rng "library" without rnd')
+        randomize = own or "rnd" in request
+        if "rnd" in request:
+            if len(request["rnd"]) != 2 * par.n:
+                return FIXED_LENGTH
             coins.queue = [bytes.fromhex(request["rnd"])]
-        try:
+
+        def sign():
             if internal:
-                sig = sk.sign(message, randomize)
-            elif hashed:
-                sig = sk.sign_hash(message, randomize, context, prehash)
-            else:
-                sig = sk.sign_pure(message, randomize, context)
+                return sk.sign(message, randomize)
+            if hashed:
+                return sk.sign_hash(message, randomize, context, prehash)
+            return sk.sign_pure(message, randomize, context)
+
+        try:
+            sig = own_randomness(sign) if own else sign()
         except ValueError as error:
             if len(context) > 255 and str(error) == "Context too long":
                 coins.queue = []

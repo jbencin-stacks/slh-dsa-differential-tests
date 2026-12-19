@@ -22,9 +22,14 @@ const rejected = (error, ...prefixes) => error instanceof RangeError && prefixes
 
 function run(scheme, r) {
   if (r.op === 'keygen') {
-    // keygen takes SK.seed || SK.prf || PK.seed.
-    const { publicKey, secretKey } = scheme.keygen(unhex(r.seed));
-    return { pk: hex(publicKey), sk: hex(secretKey) };
+    try {
+      // keygen takes SK.seed || SK.prf || PK.seed. Without a seed it draws one itself.
+      const { publicKey, secretKey } = r.seed === undefined ? scheme.keygen() : scheme.keygen(unhex(r.seed));
+      return { pk: hex(publicKey), sk: hex(secretKey) };
+    } catch (error) {
+      if (r.seed !== undefined && r.seed.length !== 2 * scheme.lengths.seed && rejected(error, '"seed" expected')) return null;
+      throw error;
+    }
   }
   const message = unhex(r.message);
   const context = unhex(r.context ?? '');
@@ -50,10 +55,13 @@ function run(scheme, r) {
       // noble has no import step: an encoded secret key is used as is.
       const secretKey = r.seed !== undefined ? scheme.keygen(unhex(r.seed)).secretKey : unhex(r.sk);
       const publicKey = scheme.getPublicKey(secretKey);
-      const extraEntropy = r.rnd !== undefined ? unhex(r.rnd) : false;
-      const signature = signer.sign(message, secretKey, { ...opts, extraEntropy });
+      if (r.rng !== undefined && (r.rng !== 'library' || r.rnd !== undefined)) throw Error('expected rng "library" without rnd');
+      // noble draws addrnd itself unless the caller supplies it, or turns it off with false.
+      if (r.rng === undefined) opts.extraEntropy = r.rnd !== undefined ? unhex(r.rnd) : false;
+      const signature = signer.sign(message, secretKey, opts);
       return { pk: hex(publicKey), sk: hex(secretKey), sig: hex(signature) };
     } catch (error) {
+      if (r.rnd !== undefined && r.rnd.length !== 2 * scheme.lengths.signRand && rejected(error, 'expected Uint8Array of length')) return null;
       if (context.length > 255 && rejected(error, 'context should be 255 bytes or less')) return null;
       if (r.sk !== undefined && rejected(error, '"secretKey" expected')) return null;
       throw error;

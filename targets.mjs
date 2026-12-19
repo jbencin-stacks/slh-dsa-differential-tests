@@ -5,7 +5,8 @@
 //
 // A signature's position in the hypertree and its FORS leaves come from H_msg(R, PK, M'), so random
 // inputs reach the first or last leaf of a tree only by chance. This module computes PRF_msg and
-// H_msg (FIPS 205 section 11) for a known key and searches a counter for messages that hit them.
+// H_msg (FIPS 205 section 11) for a known key and searches a counter for messages that hit them, at
+// every layer of the hypertree.
 import { createHash, createHmac } from 'node:crypto';
 import { sets } from './inputs.mjs';
 
@@ -59,20 +60,23 @@ export function messageDigest(set, { skPrf, optRand, pkSeed, pkRoot }, mPrime) {
  * pure signing. `r` is the randomizer R that every backend's signature must begin with.
  */
 export function targetedCases(set, sk) {
-  const { n, hp, a, k } = sets[set];
+  const { n, d, hp, a, k } = sets[set];
   const key = Buffer.from(sk, 'hex');
   const [skPrf, pkSeed, pkRoot] = [1, 2, 3].map(i => key.subarray(i * n, (i + 1) * n));
   const lastLeaf = 2 ** hp - 1, lastFors = 2 ** a - 1;
-  // The leaf of the layer-1 tree is the low h' bits of idx_tree.
-  const parent = ({ idxTree }) => Number(idxTree & BigInt(lastLeaf));
+  // ht_sign (FIPS 205 Algorithm 12) signs at idx_leaf in layer 0, and at each higher layer at the
+  // next h' bits of idx_tree, from the low end.
+  const leaf = ({ idxTree, idxLeaf }, layer) => (layer === 0 ? idxLeaf
+    : Number((idxTree >> BigInt(hp * (layer - 1))) & BigInt(lastLeaf)));
   const goals = {
-    'first leaf of the bottom XMSS tree': digest => digest.idxLeaf === 0,
-    'last leaf of the bottom XMSS tree': digest => digest.idxLeaf === lastLeaf,
-    'first leaf of the layer-1 XMSS tree': digest => parent(digest) === 0,
-    'last leaf of the layer-1 XMSS tree': digest => parent(digest) === lastLeaf,
     'first leaf of the first FORS tree': digest => digest.fors[0] === 0,
     'last leaf of the last FORS tree': digest => digest.fors[k - 1] === lastFors,
   };
+  for (let layer = 0; layer < d; layer++) {
+    const tree = layer === 0 ? 'bottom' : layer === d - 1 ? 'top' : `layer-${layer}`;
+    goals[`first leaf of the ${tree} XMSS tree`] = digest => leaf(digest, layer) === 0;
+    goals[`last leaf of the ${tree} XMSS tree`] = digest => leaf(digest, layer) === lastLeaf;
+  }
   const found = [];
   for (let counter = 0; Object.keys(goals).length; counter++) {
     const message = Buffer.alloc(8);

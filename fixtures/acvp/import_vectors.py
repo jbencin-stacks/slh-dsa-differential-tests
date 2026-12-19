@@ -1,7 +1,7 @@
 # Copyright (C) 2026 Stacks Open Internet Foundation
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Regenerate the offline SLH-DSA fixtures from the pinned NIST ACVP sample sets."""
+"""Regenerate the offline SLH-DSA fixtures from the pinned NIST ACVP sample sets of both revisions."""
 
 import argparse
 import hashlib
@@ -12,6 +12,10 @@ from urllib.request import urlopen
 REVISION = "c719d09ba78c58c8a2083f0967c23fafb2e088bc"
 BASE = f"https://raw.githubusercontent.com/usnistgov/ACVP-Server/{REVISION}/gen-val/json-files"
 HERE = Path(__file__).parent
+# NIST publishes one sample set per revision. Each revision's fixtures carry this suffix in their file names.
+REVISIONS = {"FIPS205": "", "FIPS205-tr1": "-tr1"}
+# The twelve parameter sets of FIPS 205. FIPS205-tr1 adds six "-24" sets that no tested library implements.
+SETS = {f"SLH-DSA-{family}-{size}{variant}" for family in ("SHA2", "SHAKE") for size in (128, 192, 256) for variant in "sf"}
 
 
 def groups(source, dataset, filename):
@@ -25,9 +29,11 @@ def groups(source, dataset, filename):
 
 
 def paired(source, dataset, answers_file):
-    """Pair each prompt with its published answer by group and case ID."""
+    """Pair each prompt of the twelve FIPS 205 sets with its published answer by group and case ID."""
     results = groups(source, dataset, answers_file)
     for gid, group in groups(source, dataset, "prompt").items():
+        if group["parameterSet"] not in SETS:
+            continue
         answers = {t["tcId"]: t for t in results[gid]["tests"]}
         yield group, [(t, answers.pop(t["tcId"])) for t in group["tests"]]
         if answers:
@@ -44,17 +50,17 @@ def framing(group, test):
     return "prehash", {**fields, "ph": test["hashAlg"]}
 
 
-def keygen(source):
+def keygen(source, revision):
     """Seeds for slh_keygen_internal with the expected encoded keys."""
-    for group, tests in paired(source, "SLH-DSA-keyGen-FIPS205", "expectedResults"):
+    for group, tests in paired(source, f"SLH-DSA-keyGen-{revision}", "expectedResults"):
         yield {"set": group["parameterSet"], "tgId": group["tgId"], "tests": [
             {"tcId": t["tcId"], "seed": (t["skSeed"] + t["skPrf"] + t["pkSeed"]).lower(),
              "pk": a["pk"].lower(), "sk": a["sk"].lower()} for t, a in tests]}
 
 
-def siggen(source):
+def siggen(source, revision):
     """Signing requests on an encoded secret key. The expected signature is stored as its SHA-256 digest."""
-    for group, tests in paired(source, "SLH-DSA-sigGen-FIPS205", "expectedResults"):
+    for group, tests in paired(source, f"SLH-DSA-sigGen-{revision}", "expectedResults"):
         cases = []
         for t, a in tests:
             mode, fields = framing(group, t)
@@ -68,10 +74,10 @@ def siggen(source):
                "deterministic": group["deterministic"], "tests": cases}
 
 
-def sigver(source):
+def sigver(source, revision):
     """Verification requests with NIST's verdict and its stated reason."""
     # Only the internal projection names the defect that each rejected case carries.
-    for group, tests in paired(source, "SLH-DSA-sigVer-FIPS205", "internalProjection"):
+    for group, tests in paired(source, f"SLH-DSA-sigVer-{revision}", "internalProjection"):
         cases = []
         for t, a in tests:
             mode, fields = framing(group, t)
@@ -95,9 +101,10 @@ def dump(fixtures):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", help="directory holding a local copy of the three NIST json-files folders")
+    parser.add_argument("--source", help="directory holding a local copy of the six NIST json-files folders")
     args = parser.parse_args()
-    (HERE / "keygen.json").write_bytes(dump(keygen(args.source)))
-    (HERE / "siggen.json").write_bytes(dump(siggen(args.source)))
-    # Whole signatures make this file about 30 MB.
-    (HERE / "sigver.json").write_bytes(dump(sigver(args.source)))
+    for revision, suffix in REVISIONS.items():
+        (HERE / f"keygen{suffix}.json").write_bytes(dump(keygen(args.source, revision)))
+        (HERE / f"siggen{suffix}.json").write_bytes(dump(siggen(args.source, revision)))
+        # Whole signatures make these files about 30 MB.
+        (HERE / f"sigver{suffix}.json").write_bytes(dump(sigver(args.source, revision)))

@@ -21,6 +21,7 @@ const { values } = parseArgs({ allowNegative: true, options: {
   case: { type: 'string' }, path: { type: 'string' }, shrink: { type: 'boolean' },
   candidate: { type: 'string' }, skip: { type: 'string', multiple: true },
   jobs: { type: 'string' }, vectors: { type: 'boolean', default: true }, fixed: { type: 'boolean', default: true },
+  'rust-checked': { type: 'boolean' },
 } });
 
 // ---------------------------------------------------------------------------------------------
@@ -69,7 +70,8 @@ function external(command, ...args) {
   }));
 }
 
-const rust = './rust/target/release/slh-dsa-test-adapter';
+// --rust-checked runs both crates as built by "npm run build:rust:checked", with integer-overflow checks and debug assertions.
+const rust = `./rust/target/${values['rust-checked'] ? 'checked' : 'release'}/slh-dsa-test-adapter`;
 const backends = {
   // RustCrypto slh-dsa twice: its methods that take a context, and its signature-crate traits with multipart messages.
   rustcrypto: external(rust, 'rustcrypto'), 'rustcrypto-traits': external(rust, 'rustcrypto-traits'),
@@ -139,6 +141,16 @@ function preHashFraming(message, context, ph) {
   const outputLength = { 'SHAKE-128': 32, 'SHAKE-256': 64 }[ph];
   const digest = createHash(preHashes[ph], outputLength && { outputLength }).update(Buffer.from(message, 'hex')).digest('hex');
   return `01${lengthOctet(context)}${context}${preHashOids[ph]}${digest}`;
+}
+
+/**
+ * Another pre-hash function with the same digest length, so that only the OID in M' tells the two apart.
+ * The lengths are those of FIPS 205 section 10.2.2, with 256 and 512 bits for the two XOFs.
+ */
+function otherPreHash(ph) {
+  const group = [['SHA2-224', 'SHA2-512/224', 'SHA3-224'], ['SHA2-256', 'SHA2-512/256', 'SHA3-256', 'SHAKE-128'],
+    ['SHA2-384', 'SHA3-384'], ['SHA2-512', 'SHA3-512', 'SHAKE-256']].find(names => names.includes(ph));
+  return group[(group.indexOf(ph) + 1) % group.length];
 }
 
 const abstentions = {}, reframed = {};
@@ -289,13 +301,15 @@ const flipWithin = (encoded, [start, end], bit) => flip(encoded, 8 * start + (bi
 // ---------------------------------------------------------------------------------------------
 // NIST ACVP vectors
 
-const fixture = name => new URL(`fixtures/acvp/${name}`, import.meta.url);
-const acvp = values.vectors && {
-  keygen: JSON.parse(readFileSync(fixture('keygen.json'))),
-  siggen: JSON.parse(readFileSync(fixture('siggen.json'))),
-  sigver: JSON.parse(readFileSync(fixture('sigver.json'))),
-};
-// Cases per parameter set in the pinned ACVP revision.
+const fixture = name => JSON.parse(readFileSync(new URL(`fixtures/acvp/${name}`, import.meta.url)));
+// NIST publishes one sample set per revision of its SLH-DSA tests. Both cover the twelve FIPS 205 sets.
+const acvp = values.vectors && Object.entries({ FIPS205: '', 'FIPS205-tr1': '-tr1' }).map(([revision, suffix]) => ({
+  revision,
+  keygen: fixture(`keygen${suffix}.json`),
+  siggen: fixture(`siggen${suffix}.json`),
+  sigver: fixture(`sigver${suffix}.json`),
+}));
+// Cases per parameter set in each sample set of the pinned ACVP release.
 const acvpCounts = {
   keygen: 10,
   signing: { pure: 14, internal: 14, prehash: 24 },
@@ -306,19 +320,19 @@ const tests = (groups, set) => groups.filter(group => group.set === set)
   .flatMap(({ tests, ...group }) => tests.map(test => ({ ...group, ...test })));
 const countModes = list => Object.fromEntries(Object.keys(modeNames).map(mode => [mode, list.filter(test => test.mode === mode).length]));
 
-/** Compare each backend directly with NIST's keys, signature bytes and verification verdicts. */
-async function acvpAnswers(set) {
+/** Compare each backend directly with NIST's keys, signature bytes and verification verdicts in one sample set. */
+async function acvpAnswers(set, { revision, keygen, siggen, sigver }) {
   const { n } = sets[set];
-  const failAt = id => detail => deviation(set, `ACVP ${id}`, detail);
+  const failAt = id => detail => deviation(set, `ACVP ${revision} ${id}`, detail);
 
-  const keys = tests(acvp.keygen, set);
+  const keys = tests(keygen, set);
   const generated = await ask(set, keys.map(({ seed }) => ({ op: 'keygen', seed })));
   keys.forEach(({ tgId, tcId, pk, sk }, i) => {
     agreeSigned(failAt(`keyGen tgId ${tgId} tcId ${tcId}`), 'key pair', column(generated, i), { set, expected: { pk, sk }, fields: ['pk', 'sk'] });
   });
 
   // Signature generation from an encoded secret key, checked against the digest of NIST's signature.
-  const signing = tests(acvp.siggen, set);
+  const signing = tests(siggen, set);
   const signed = await ask(set, signing.map(test => test.request));
   const published = [];
   signing.forEach(({ tgId, tcId, mode, deterministic, request, sigLength, sigSHA256 }, i) => {
@@ -342,32 +356,32 @@ async function acvpAnswers(set) {
   });
 
   // Signature verification, including NIST's altered and wrong-length signatures.
-  const verifying = tests(acvp.sigver, set);
+  const verifying = tests(sigver, set);
   const verdicts = await ask(set, verifying.map(test => test.request));
   verifying.forEach(({ tgId, tcId, mode, request, expected, reason }, i) => {
     const id = `sigVer tgId ${tgId} tcId ${tcId} (${modeNames[mode]}${request.ph ? `, ${request.ph}` : ''}: ${reason})`;
     expect(failAt(id), 'verdict', column(verdicts, i), expected, mode !== 'pure');
   });
 
-  assert.equal(keys.length, acvpCounts.keygen, 'pinned ACVP key generation case count');
-  assert.deepEqual(countModes(signing), acvpCounts.signing, 'pinned ACVP signing case counts');
-  assert.deepEqual(countModes(verifying), acvpCounts.verification, 'pinned ACVP verification case counts');
+  assert.equal(keys.length, acvpCounts.keygen, `pinned ACVP ${revision} key generation case count`);
+  assert.deepEqual(countModes(signing), acvpCounts.signing, `pinned ACVP ${revision} signing case counts`);
+  assert.deepEqual(countModes(verifying), acvpCounts.verification, `pinned ACVP ${revision} verification case counts`);
   return `${keys.length} key generation, ${signing.length} signing and ${verifying.length} verification cases`;
 }
 
 // ---------------------------------------------------------------------------------------------
-// Limits of the interface: context length and malformed secret keys
+// Limits of the interface: context length, malformed secret keys, and seeds and randomness of a wrong length
 
 /**
- * Probe the longest context, the first rejected one, and secret keys that are not well formed.
- * Returns the valid secret key that the probes used.
+ * Probe the longest context, the first rejected one, secret keys that are not well formed, and
+ * seeds and signing randomness of a wrong length. Returns the valid secret key that the probes used.
  */
 async function limits(set) {
   const { n } = sets[set];
   const failAt = id => detail => deviation(set, `limit: ${id}`, detail);
   const message = '616263';
   // Any valid key will do. This one comes from NIST when the vectors are loaded.
-  const seed = acvp ? tests(acvp.keygen, set)[0].seed : 'a7'.repeat(3 * n);
+  const seed = acvp ? tests(acvp[0].keygen, set)[0].seed : 'a7'.repeat(3 * n);
   const { sk: key } = agreeSigned(failAt('key generation'), 'key pair', column(await ask(set, [{ op: 'keygen', seed }]), 0), { set, fields: ['pk', 'sk'] }) ?? {};
   assert.ok(key, 'no backend derived a key for the limit probes');
   const sign = { op: 'sign', sk: key, message, context: '' };
@@ -395,6 +409,34 @@ async function limits(set) {
         `and used for signing by ${signers.map(([name]) => name).join(', ') || 'no backend'}.`);
     }
   });
+
+  // Key seeds and addrnd have one valid length each. A library may refuse another length, and an
+  // interface that draws them from a random source leaves no way to pass one. A key or a signature
+  // made from one has no defined value, so that answer is a deviation.
+  const malformed = [
+    ['signing randomness one byte short', { ...sign, rnd: 'a5'.repeat(n - 1) }],
+    ['signing randomness one byte long', { ...sign, rnd: 'a5'.repeat(n + 1) }],
+    ['empty signing randomness', { ...sign, rnd: '' }],
+    ['a key generation seed three bytes short', { op: 'keygen', seed: 'a5'.repeat(3 * n - 3) }],
+    ['a key generation seed three bytes long', { op: 'keygen', seed: 'a5'.repeat(3 * n + 3) }],
+  ];
+  const refusals = await ask(set, malformed.map(([, request]) => request));
+  for (const [what, indices] of [['Signing randomness', [0, 1, 2]], ['A key generation seed', [3, 4]]]) {
+    const refused = new Set(), panicking = new Set(), unreachable = new Set();
+    for (const i of indices) {
+      for (const [name, answer] of column(refusals, i)) {
+        if (answer === null) refused.add(name);
+        else if (abstained(answer)) unreachable.add(name);
+        // A Rust panic outside the adapter's own source is the library's answer to this input.
+        else if (crashed(answer) && answer.crash.includes('panicked at') && !answer.crash.includes('src/main.rs')) panicking.add(name);
+        else failAt(malformed[i][0])(`${name} answer: expected a refusal, got ${describe(answer)}`);
+      }
+    }
+    const list = group => [...group].join(', ') || 'no backend';
+    note(set, `${what} of a wrong length is refused by ${list(refused)}, makes ${list(panicking)} panic, ` +
+      `and cannot be passed to ${list(unreachable)}, whose interface draws it from a random source or takes a fixed-size value.`);
+  }
+
   if (!longest) return key;
   const verify = { op: 'verify', pk: longest.pk, sig: longest.sig, message, context: 'a5'.repeat(255) };
   const verifying = [
@@ -407,6 +449,104 @@ async function limits(set) {
     expect(failAt(label), 'verdict', column(verdicts, i), expected, request.ph !== undefined);
   });
   return key;
+}
+
+// ---------------------------------------------------------------------------------------------
+// One reference signature per parameter set: every element altered, the other hash family, and
+// signatures and keys from randomness that a library draws itself
+
+const referenceMessage = Buffer.from('SLH-DSA differential reference').toString('hex');
+const references = new Map();
+/**
+ * A key pair and its deterministic pure signature of the reference message, agreed by all backends.
+ * It is made once per parameter set, and the set of the other hash family asks for it too.
+ */
+function reference(set) {
+  if (!references.has(set)) {
+    const seed = Buffer.from(Array.from({ length: 3 * sets[set].n }, (_, i) => 3 * i + 1)).toString('hex');
+    references.set(set, ask(set, [{ op: 'sign', seed, message: referenceMessage, context: '' }]).then(answers =>
+      agreeSigned(detail => deviation(set, 'reference signature', detail), 'deterministic signing', column(answers, 0), { set })));
+  }
+  return references.get(set);
+}
+
+/**
+ * Change one bit in each n-byte element of the reference signature in turn: R, every FORS secret
+ * value and authentication node, and every WOTS+ chain value and XMSS authentication node of every
+ * layer. A verifier that leaves an element unchecked accepts one of these. Returns the element count.
+ */
+async function sweep(set) {
+  const { n, sig } = sets[set];
+  const agreed = await reference(set);
+  if (!agreed) return 0;
+  const fail = detail => deviation(set, 'element sweep', detail);
+  const verify = { op: 'verify', pk: agreed.pk, sig: agreed.sig, message: referenceMessage, context: '' };
+  // Every request repeats the signature, so the requests are built one batch of about 32 MB at a time.
+  const indices = [-1, ...Array(sig / n).keys()];
+  const size = Math.max(1, Math.floor(16e6 / sig));
+  for (let offset = 0; offset < indices.length; offset += size) {
+    const batch = indices.slice(offset, offset + size);
+    // The changed bit moves through all 8n positions of an element as the element index grows.
+    const verdicts = await ask(set, batch.map(e => (e < 0 ? verify : { ...verify, sig: flip(agreed.sig, 8 * n * e + ((37 * e) % (8 * n))) })));
+    batch.forEach((e, i) => {
+      if (e < 0) expect(fail, 'unaltered reference signature', column(verdicts, i), true);
+      else expect(fail, `signature with a changed bit in element ${e}, ${signatureRegion(set, e * n)}`, column(verdicts, i), false);
+    });
+  }
+  return sig / n;
+}
+
+/**
+ * The SHA2 and SHAKE sets of one size share their key and signature lengths, so nothing but the
+ * hash family separates them. A valid signature and public key of the other one must not verify here.
+ */
+async function otherFamily(set) {
+  const other = set.includes('SHA2') ? set.replace('SHA2', 'SHAKE') : set.replace('SHAKE', 'SHA2');
+  const foreign = await reference(other);
+  if (!foreign) return;
+  const verdicts = await ask(set, [{ op: 'verify', pk: foreign.pk, sig: foreign.sig, message: referenceMessage, context: '' }]);
+  expect(detail => deviation(set, 'limit: other hash family', detail), `signature and public key of ${other}`, column(verdicts, 0), false);
+}
+
+/**
+ * Key generation and hedged signing with randomness that the library draws itself, as a caller who
+ * supplies none gets it. No two answers can match byte for byte. Instead, every backend derives
+ * each generated key again from its seeds, and every backend verifies each signature.
+ */
+async function ownRandomness(set) {
+  const { n, pk: pkLength, sk: skLength, sig: sigLength } = sets[set];
+  const fail = detail => deviation(set, 'library randomness', detail);
+  const agreed = await reference(set);
+  if (!agreed) return;
+  const answers = await ask(set, [{ op: 'keygen' }, { op: 'sign', sk: agreed.sk, message: referenceMessage, context: '', rng: 'library' }]);
+  /** The backends whose answer to request `index` has the named octet strings and passes `wellFormed`. */
+  const usable = (index, label, fields, wellFormed) => participants(fail, label, column(answers, index), true).filter(([name, answer]) => {
+    const problem = hasFields(answer, fields) ? wellFormed(answer) : `expected ${fields.join(', ')}`;
+    if (problem) fail(`${name} ${label}: ${problem}, got ${describe(answer)}`);
+    return !problem;
+  });
+  const distinct = (label, entries, value) => {
+    if (new Set(entries.map(([, answer]) => value(answer))).size !== entries.length) fail(`${label}: ${entries.map(([name]) => name).join(', ')} did not all draw different randomness`);
+  };
+
+  // A secret key is SK.seed || SK.prf || PK.seed || PK.root, and its last 2n bytes are the public key.
+  const generated = usable(0, 'key generation from its own randomness', ['pk', 'sk'], ({ pk, sk }) =>
+    (pk.length !== 2 * pkLength || sk.length !== 2 * skLength ? 'expected the FIPS 205 key lengths'
+      : sk.slice(4 * n) !== pk && 'expected a secret key that ends with the public key'));
+  distinct('generated keys', generated, ({ sk }) => sk);
+  const derived = await ask(set, generated.map(([, { sk }]) => ({ op: 'keygen', seed: sk.slice(0, 6 * n) })));
+  generated.forEach(([name, { pk, sk }], i) => {
+    agreeSigned(fail, `key pair that ${name} generated from its own randomness`, column(derived, i), { set, expected: { pk, sk }, fields: ['pk', 'sk'] });
+  });
+
+  // R is the first n bytes of a signature. Deterministic signing would repeat the reference signature's R.
+  const signers = usable(1, 'hedged signing from its own randomness', ['pk', 'sk', 'sig'], ({ pk, sk, sig }) =>
+    (pk !== agreed.pk || sk !== agreed.sk ? 'expected the keys of the request'
+      : sig.length !== 2 * sigLength ? `expected a signature of ${sigLength} bytes`
+        : sig.startsWith(agreed.sig.slice(0, 2 * n)) && 'expected an R other than the deterministic one'));
+  distinct('hedged signatures', signers, ({ sig }) => sig.slice(0, 2 * n));
+  const verdicts = await ask(set, signers.map(([, { sig }]) => ({ op: 'verify', pk: agreed.pk, sig, message: referenceMessage, context: '' })));
+  signers.forEach(([name], i) => expect(fail, `signature that ${name} made with its own randomness`, column(verdicts, i), true));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -463,8 +603,17 @@ function probes(set, input, { pk, sig }, hedged, variant) {
   if (context) list.push(['dropped context', false, { ...verify, context: '' }]);
   if (hedged) list.push(['hedged signature', true, { ...verify, sig: hedged.sig }]);
   if (variant) {
-    list.push([`${internal ? 'internal-interface' : `HashSLH-DSA ${ph}`} signature`, true, { op: 'verify', pk, sig: variant.sig, ...variantFields }, true],
-      [`${internal ? 'internal-interface' : 'HashSLH-DSA'} signature as pure`, false, { ...verify, sig: variant.sig }]);
+    const kind = internal ? 'internal-interface' : 'HashSLH-DSA';
+    const variantVerify = { op: 'verify', pk, sig: variant.sig, ...variantFields };
+    list.push([`${internal ? kind : `${kind} ${ph}`} signature`, true, variantVerify, true],
+      [`${kind} signature as pure`, false, { ...verify, sig: variant.sig }],
+      [`${kind} signature with a changed message`, false, { ...variantVerify, message: message ? flip(message, bit) : '00' }, true],
+      [`${kind} signature with a changed PK.root`, false, { ...variantVerify, pk: flipWithin(pk, [n, 2 * n], bit) }, true]);
+    if (!internal) {
+      // A HashSLH-DSA signature binds its context and, through the OID in M', its pre-hash function.
+      list.push(['HashSLH-DSA signature with a changed context', false, { ...variantVerify, context: context ? flip(context, bit) : '00' }, true],
+        [`HashSLH-DSA signature under another pre-hash function (${ph} as ${otherPreHash(ph)})`, false, { ...variantVerify, ph: otherPreHash(ph) }, true]);
+    }
   }
   return list;
 }
@@ -529,10 +678,10 @@ async function checkCases(set, cases) {
   return failures;
 }
 
-/** Cases per round. The verification round repeats each signature about 25 times. */
+/** Cases per round. The verification round repeats each signature up to 30 times. */
 const batchSize = set => Math.max(4, Math.min(64, Math.floor(16e6 / (25 * sets[set].sig))));
 
-const replayArgs = (values.candidate ? ` --candidate '${values.candidate.replaceAll("'", `'"'"'`)}'` : '') +
+const replayArgs = (values['rust-checked'] ? ' --rust-checked' : '') + (values.candidate ? ` --candidate '${values.candidate.replaceAll("'", `'"'"'`)}'` : '') +
   skipped.map(name => ` --skip ${name}`).join('');
 const replay = (set, input) => `npm test -- --no-vectors --set ${set}${replayArgs} --case '${JSON.stringify(input)}'`;
 
@@ -586,10 +735,12 @@ await Promise.all(names.map(async name => {
 const started = Date.now();
 const elapsed = () => `${((Date.now() - started) / 1000).toFixed(0)}s`;
 console.log(`SLH-DSA differential run: ${selected.length} parameter sets, ${names.length} backends (${names.join(', ')}), seed ${randomSeed}, ${runs} generated cases per set, ${jobs} jobs`);
+if (values['rust-checked']) console.log('The Rust crates run with integer-overflow checks and debug assertions.');
 
 /** Run every check for one parameter set. Sets run concurrently and share the process limit. */
 async function runSet(set) {
-  const before = deviations.length;
+  // Sets run concurrently, so a set counts only the deviations filed under its own name.
+  const found = () => deviations.filter(entry => entry.set === set).length;
   if (values.case !== undefined) {
     const failed = await checkAll(set, [JSON.parse(values.case)], 'replayed');
     console.log(`${set}: replay ${failed ? 'FAILED' : 'passed'} across ${names.length} backends`);
@@ -610,15 +761,16 @@ async function runSet(set) {
     }
     return;
   }
-  if (acvp) {
-    const counts = await acvpAnswers(set);
-    console.log(`${set} ACVP: ${counts} ${deviations.length === before ? 'passed' : 'checked, WITH DEVIATIONS,'} across ${names.length} backends (${elapsed()})`);
+  for (const vectors of acvp || []) {
+    const before = found();
+    const counts = await acvpAnswers(set, vectors);
+    console.log(`${set} ACVP ${vectors.revision}: ${counts} ${found() === before ? 'passed' : 'checked, WITH DEVIATIONS,'} across ${names.length} backends (${elapsed()})`);
   }
-  let fixed = [], targeted = [], fixedFailed = 0;
+  let fixed = [], targeted = [], fixedFailed = 0, elements = 0;
   if (values.fixed) {
     targeted = targetedCases(set, await limits(set));
     fixed = [...fixedCases(set), ...targeted];
-    fixedFailed = await checkAll(set, fixed, 'fixed');
+    [fixedFailed, elements] = await Promise.all([checkAll(set, fixed, 'fixed'), sweep(set), otherFamily(set), ownRandomness(set)]);
   }
   let generatedFailed = 0;
   if (runs) {
@@ -631,9 +783,9 @@ async function runSet(set) {
       console.log(JSON.stringify({ set, seed: randomSeed, passed: runs, backends: names, inputSHA256: hash.digest('hex') }));
     }
   }
-  const clean = deviations.length === before;
+  const clean = found() === 0;
   const checked = [
-    values.fixed && `limits, ${fixed.length - fixedFailed} of ${fixed.length} fixed cases (${targeted.length} aimed at extreme tree and FORS indices)`,
+    values.fixed && `limits, ${elements} altered signature elements, ${fixed.length - fixedFailed} of ${fixed.length} fixed cases (${targeted.length} aimed at extreme tree and FORS indices)`,
     `${runs - generatedFailed} of ${runs} generated cases`,
   ].filter(Boolean).join(' and ');
   console.log(`${set}: ${checked} ${clean ? 'passed' : 'passed, WITH DEVIATIONS,'} across ${names.length} backends (seed ${randomSeed}, ${elapsed()})`);
@@ -647,7 +799,7 @@ if (Object.keys(reframed).length) {
   console.log(`\nHashSLH-DSA requests that a backend has no interface for, answered through its internal interface with M' framed by the suite:\n${table(reframed)}`);
 }
 if (Object.keys(abstentions).length) {
-  console.log(`\nRequests outside pure SLH-DSA that a backend has no interface for, left out of the comparison:\n${table(abstentions)}`);
+  console.log(`\nRequests that a backend has no interface for, left out of the comparison:\n${table(abstentions)}`);
 }
 if (notes.size) {
   console.log('\nDifferences in behavior that FIPS 205 leaves open:');

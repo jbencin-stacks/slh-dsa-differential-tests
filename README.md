@@ -6,7 +6,9 @@ The suite checks that signing and verification are correct and interoperable. It
 
 ## Results
 
-**No deviations found.** In the default run on all twelve parameter sets, every implementation reproduced NIST's keys and signatures byte for byte, gave NIST's verdict on every verification vector, and agreed with the others on every fixed and generated case. A campaign of **6,800 more generated cases** across the twelve sets also found none. The self-test detects all ten planted defects.
+**No deviations found.** In the default run on all twelve parameter sets, every implementation reproduced NIST's keys and signatures byte for byte, gave NIST's verdict on every verification vector, and agreed with the others on every fixed and generated case. A campaign of **6,800 more generated cases** across the twelve sets also found none. The self-test detects all eleven planted defects.
+
+**Added after that run.** The `FIPS205-tr1` vectors, the element sweep, the targets at every hypertree layer, the further HashSLH-DSA and internal-interface probes, and the probes of library randomness, wrong-length inputs, and the other hash family are newer than the runs above. They pass on the six `f` sets with all seven backends, and the fixed checks alone pass on `SLH-DSA-SHA2-128s` and `SLH-DSA-SHAKE-256s`. TBD-RESULTS: a default run of all twelve sets with these checks.
 
 The run did surface differences in behavior that FIPS 205 leaves to the implementation. None of them changes a signature or a verdict on well-formed input.
 
@@ -15,7 +17,7 @@ The run did surface differences in behavior that FIPS 205 leaves to the implemen
 | **Secret key with a wrong `PK.root`.** The last `n` bytes of an encoded secret key repeat the public root. | `fips205` and Python `slh-dsa` recompute the root on import and refuse the key. RustCrypto `slh-dsa`, noble, CIRCL, and OpenSSL sign with it, and their signatures are byte-identical to each other but verify under no public key. |
 | **Wrong-length public key or signature in verification.** | noble throws a `RangeError`. The other five return `false`. The adapter maps the exception to a rejection. |
 | **Weak pre-hash in HashSLH-DSA.** | noble refuses a pre-hash function whose collision strength is below the parameter set's, such as SHA-256 with a 192-bit set. `fips205`, CIRCL, and Python `slh-dsa` accept any function they implement. |
-| **Wrong-length signing randomness.** Not a suite case: found in the source and confirmed with a separate program. | RustCrypto `SigningKey::try_sign_with_context` panics when `opt_rand` is not `n` bytes, although it returns a `Result`. The adapter checks the length first. |
+| **Signing randomness or a key seed of a wrong length.** | noble and OpenSSL refuse both. RustCrypto `SigningKey::try_sign_with_context` panics when `opt_rand` is not `n` bytes, although it returns a `Result`, and `slh_keygen_internal` panics when one of its three seeds is not `n` bytes. The other interfaces draw `n` bytes from a random source or take fixed-size arrays, so they cannot be given another length. |
 
 ## Cross-library coverage
 
@@ -23,6 +25,7 @@ The run did surface differences in behavior that FIPS 205 leaves to the implemen
 | ---- | ---- |
 | Pure SLH-DSA, deterministic | **6 signers × 6 verifiers**, from the same key seed, message, and context |
 | Pure SLH-DSA, hedged | **6 signers × 6 verifiers**, with `n` more bytes of shared signing randomness |
+| Pure SLH-DSA, hedged with randomness that the library draws | **4 signers × 6 verifiers**, once per parameter set. RustCrypto and CIRCL only take a caller's random source |
 | Internal interface (`slh_sign_internal`) | **5 signers × 5 verifiers**. CIRCL does not export it |
 | HashSLH-DSA (pre-hash) | **6 signers × 6 verifiers** for each of the 12 pre-hash functions. See the note below |
 
@@ -52,6 +55,8 @@ The parameter sets are `SLH-DSA-{SHA2,SHAKE}-{128,192,256}{s,f}`.
 
 **Not included.** Bouncy Castle needs a JDK, which the development machine lacks. Rust crates that wrap PQClean or the SPHINCS+ reference code implement the round-3 submission, whose signatures differ from FIPS 205.
 
+**Not covered.** NIST's `FIPS205-tr1` vectors add six parameter sets, `SLH-DSA-{SHA2,SHAKE}-{128,192,256}-24`, with signatures of 3,856 to 14,944 bytes. None of the six libraries implements them, so the importer leaves their vectors out. Every run so far used one x86-64 build of each library: 32-bit and aarch64 targets and software-only hash backends are untested.
+
 ## Run locally
 
 On Linux or macOS, install the following prerequisites.
@@ -67,7 +72,7 @@ npm run build
 npm test
 ```
 
-The default run checks every NIST vector, the fixed cases, and **4 generated cases per parameter set**. SLH-DSA signing is slow, and the `s` sets cost 10 to 20 times as much as the `f` sets. On a 16-thread desktop CPU the full run takes about 24 minutes, and `npm test -- --set f` takes about 2 minutes. A single SHAKE signature of an `s` set takes seconds in every implementation tested.
+The default run checks every NIST vector, the fixed cases, and **4 generated cases per parameter set**. SLH-DSA signing is slow, and the `s` sets cost 10 to 20 times as much as the `f` sets. On a 16-thread desktop CPU, `npm test -- --set f --runs 0` takes about 5 minutes. The full run took about 24 minutes before the checks listed under [Results](#results) were added. TBD-TIMING: the full run with them. A single SHAKE signature of an `s` set takes seconds in every implementation tested.
 
 Select parameter sets with `--set`, which takes a full name or a part of one and may repeat. This example runs 200 repeatable cases for the two 128f sets.
 
@@ -85,12 +90,20 @@ npm test -- --set 128f --runs 200 --seed 205
 | `--no-fixed` | Skip the limits and the fixed cases. |
 | `--skip BACKEND` | Leave out `rustcrypto`, `rustcrypto-traits`, `fips205`, `noble`, `circl`, `slhdsa-py`, or `openssl`. May repeat. |
 | `--candidate PATH` | Add an implementation. See [Add an implementation](#add-an-implementation). |
+| `--rust-checked` | Run both Rust crates as built with integer-overflow checks and debug assertions. See below. |
 
 To run without a backend you cannot build, skip it by name. The result lines report the reduced backend count. This example runs without OpenSSL.
 
 ```sh
 npm run build:rust && npm run build:go
 npm test -- --skip openssl
+```
+
+**Rust overflow checks.** A release build wraps on integer overflow and skips `debug_assert!`. To run the two crates with both checks on, build the adapter with the `checked` profile and select it. An overflow or a failed assertion then stops the adapter, and the suite reports the request as a deviation.
+
+```sh
+npm run build:rust:checked
+npm test -- --rust-checked
 ```
 
 ## What gets checked
@@ -100,15 +113,18 @@ A **deviation** is any answer that differs from a published value, from a logica
 - **Keys and signatures.** Compare encoded public keys, secret keys, and signatures byte for byte, and check their FIPS 205 lengths.
 - **Both key paths.** Deterministic signing derives the key from `SK.seed || SK.prf || PK.seed`. The other signatures import the encoded secret key, so both routes into each library are compared.
 - **Hedged signing.** All six accept the `n` bytes of randomness from the case. Supplying `PK.seed` as the randomness must reproduce the deterministic signature, and any other value must not.
-- **Invalid inputs.** Every verifier must reject a changed message, context, or key, and a changed bit in each of the three signature components `R`, `SIG_FORS`, and `SIG_HT`. It must also reject keys and signatures that are truncated or extended by one byte or by `n` bytes, and an empty signature.
-- **Domain separation.** A pure signature must not verify as HashSLH-DSA, and a HashSLH-DSA or internal-interface signature must not verify as pure. Moving a byte from the message into the context must not verify. A pure signature must verify through the internal interface when given `M' = 0x00 || len(ctx) || ctx || M`.
-- **Limits.** Signing and verification accept a 255-byte context and must reject a 256-byte one. Signing must refuse a secret key that is empty, one byte short, or one byte long.
+- **Invalid inputs.** Every verifier must reject a changed message, context, or key, and a changed bit in each of the three signature components `R`, `SIG_FORS`, and `SIG_HT`. It must also reject keys and signatures that are truncated or extended by one byte or by `n` bytes, and an empty signature. HashSLH-DSA and internal-interface signatures get the changed message and key too, and HashSLH-DSA the changed context.
+- **Every signature element.** A signature is a sequence of `n`-byte hash values, 491 to 1,558 of them. For one signature per parameter set, every verifier must reject each of the signatures that differ from it by one bit in one element.
+- **Domain separation.** A pure signature must not verify as HashSLH-DSA, and a HashSLH-DSA or internal-interface signature must not verify as pure. A HashSLH-DSA signature must not verify under another pre-hash function with the same digest length, where only the OID in `M'` differs. Moving a byte from the message into the context must not verify. A pure signature must verify through the internal interface when given `M' = 0x00 || len(ctx) || ctx || M`.
+- **Other hash family.** The SHA2 and SHAKE sets of one size share their key and signature lengths. A valid signature and public key of one must not verify in the other.
+- **Limits.** Signing and verification accept a 255-byte context and must reject a 256-byte one. Signing must refuse a secret key that is empty, one byte short, or one byte long. No implementation may answer with a signature or a key when the signing randomness is not `n` bytes or the key seed is not `3n` bytes.
+- **Library randomness.** Each library that draws randomness itself generates a key and signs once with it. Every implementation must derive the same key pair from that key's seeds and must verify the signature, and the signature's `R` must differ from the deterministic one.
 
 ### NIST vectors
 
-Each parameter set runs **104 offline cases** against NIST's published answers, 1,248 in total.
+NIST publishes two sample sets for the twelve parameter sets, `FIPS205` and `FIPS205-tr1`. Each parameter set runs **104 offline cases from each** against NIST's published answers, 2,496 in total.
 
-| Operation | Cases per set | Expected result | Libraries |
+| Operation | Cases per set, in each sample set | Expected result | Libraries |
 | ---- | ---- | ---- | ---- |
 | Key generation | 10 | Exact public and secret key bytes | 6 |
 | Pure signing | 14 | Exact signature bytes: 7 deterministic, 7 with NIST's randomness | 6 |
@@ -119,17 +135,17 @@ Each parameter set runs **104 offline cases** against NIST's published answers, 
 | Internal-interface verification | 14 | 2 accept, 12 reject | 5 |
 | HashSLH-DSA verification | 14 | 2 accept, 12 reject | 6 |
 
-The rejected verification cases are NIST's: a modified message, a modified `R`, `SIG_FORS`, or `SIG_HT`, and a signature that is one byte too short or too long. Messages are up to 8,192 bytes and contexts up to 255 bytes.
+The rejected verification cases are NIST's: a modified message, a modified `R`, `SIG_FORS`, or `SIG_HT`, and a signature that is one byte too short or too long. Messages are up to 8,192 bytes in `FIPS205` and up to 256 bytes in `FIPS205-tr1`, and contexts up to 255 bytes.
 
 <details>
 <summary>Vector source and regeneration</summary>
 
-- [NIST fixtures](fixtures/acvp) hold every case of the three SLH-DSA sample sets at the pinned ACVP revision. Failures report the implementation, parameter set, operation, group ID, case ID, and NIST's reason. [Key generation source](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-keyGen-FIPS205) · [Signing source](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigGen-FIPS205) · [Verification source](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigVer-FIPS205)
-- **Signing answers are stored as digests.** `siggen.json` keeps the SHA-256 digest and length of each expected signature in place of its 8 to 50 kB. A backend that reproduces the digest has reproduced NIST's bytes, and those bytes then go to every verifier.
-- **Verification inputs are large.** `sigver.json` holds whole signatures, about 30 MB of JSON, one case per line.
+- [NIST fixtures](fixtures/acvp) hold every case of the twelve parameter sets in the SLH-DSA sample sets at the pinned ACVP revision: key generation, signing, and verification for each of the two revisions. The `-tr1` files hold `FIPS205-tr1`. Failures report the implementation, parameter set, revision, operation, group ID, case ID, and NIST's reason. `FIPS205`: [key generation](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-keyGen-FIPS205) · [signing](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigGen-FIPS205) · [verification](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigVer-FIPS205). `FIPS205-tr1`: [key generation](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-keyGen-FIPS205-tr1) · [signing](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigGen-FIPS205-tr1) · [verification](https://github.com/usnistgov/ACVP-Server/tree/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/SLH-DSA-sigVer-FIPS205-tr1)
+- **Signing answers are stored as digests.** `siggen.json` and `siggen-tr1.json` keep the SHA-256 digest and length of each expected signature in place of its 8 to 50 kB. A backend that reproduces the digest has reproduced NIST's bytes, and those bytes then go to every verifier.
+- **Verification inputs are large.** `sigver.json` and `sigver-tr1.json` hold whole signatures, about 31 MB and 27 MB of JSON, one case per line.
 - **Wycheproof** publishes no SLH-DSA vectors as of December 2026.
 
-Regenerate the fixtures with the importer. It downloads about 140 MB.
+Regenerate the fixtures with the importer. It downloads about 210 MB.
 
 ```sh
 python3 fixtures/acvp/import_vectors.py
@@ -139,17 +155,19 @@ python3 fixtures/acvp/import_vectors.py
 
 ### Fixed cases
 
-Each parameter set runs up to nine fixed cases, with the same checks as a generated case.
+Each parameter set runs three boundary cases and about 15 to 30 cases aimed at extreme indices, with the same checks as a generated case.
 
 - **Boundary inputs.** An all-zero seed with an empty message and context, an all-`0xff` seed with a 255-byte context, and a patterned seed with a 70,000-byte message, which does not fit a 16-bit length.
-- **Extreme indices.** The position of a signature in the hypertree and its FORS leaves come from the message digest, so random inputs reach the first or last leaf of a tree only by chance. The suite computes `PRF_msg` and `H_msg` itself and searches for messages that sign at the first and the last leaf of the bottom XMSS tree, of the layer-1 XMSS tree, and of a FORS tree. Each signature must begin with the `R` that the suite computed. [Source](targets.mjs)
+- **Extreme indices.** The position of a signature in the hypertree and its FORS leaves come from the message digest, so random inputs reach the first or last leaf of a tree only by chance: 1 time in 512 for an XMSS tree of most `s` sets. The suite computes `PRF_msg` and `H_msg` itself and searches for messages that sign at the first and the last leaf of the XMSS tree at every layer of the hypertree, and of a FORS tree. Each signature must begin with the `R` that the suite computed. [Source](targets.mjs)
+
+One more signature per parameter set, of a fixed message under a fixed key, serves the element sweep, the other hash family's probe, and the library-randomness probe described under [What gets checked](#what-gets-checked).
 
 ### Generated cases
 
 Each case draws a key seed, message, context, signing randomness, and a bit position from a seeded [fast-check](https://fast-check.dev) generator. [Source](inputs.mjs)
 
 - **Three signatures.** Deterministic pure, hedged pure, and one of HashSLH-DSA with a random pre-hash function or the internal interface, deterministic or hedged.
-- **Up to 26 verification probes** per implementation: the valid signatures and the invalid inputs and domain-separation checks listed above.
+- **Up to 30 verification probes** per implementation: the valid signatures and the invalid inputs and domain-separation checks listed above.
 - **Hash boundaries.** Half of the messages are sized so that `M'` ends within one byte of a block or padding boundary of `PRF_msg` or `H_msg`: SHA-256 or SHA-512 blocks for the SHA2 sets, and the SHAKE256 rate for the SHAKE sets. The rest are up to 4,096 bytes.
 - **Contexts and seeds.** Contexts are empty, random up to 255 bytes, or exactly 1, 2, 254, or 255 bytes. One seed in five is structured: three equal parts, all zero, or all `0xff`.
 
@@ -169,7 +187,7 @@ npm run campaign -- --seed 205000000 --shards 10 --runs 100 --jobs 16
 npm run audit -- runs/205000000-10x100/completed.jsonl
 ```
 
-**Campaign on record.** Three campaigns ran on 2026-12-19 with all seven backends, sized by signing cost. Every shard passed, and the audit matched all 120 input digests. Each case compares three signatures across the implementations, 20,400 in total.
+**Campaign on record.** Three campaigns ran on 2026-12-19 with all seven backends, sized by signing cost. Every shard passed, and the audit matched all 120 input digests. Each case compares three signatures across the implementations, 20,400 in total. The campaigns ran before the four further probes of HashSLH-DSA and internal-interface signatures were added.
 
 | Parameter sets | Command arguments | Cases per set | Wall time, 16 threads |
 | ---- | ---- | ---- | ---- |
@@ -195,7 +213,7 @@ npm test -- --no-vectors --shrink --set 128f --runs 100 --seed 205
 
 ## Self-test
 
-A harness that never fails proves little. The self-test adds a [deliberately wrong backend](scripts/faulty_adapter.mjs) and requires the suite to report each of ten planted defects, and to blame only that backend. The defects include a flipped signature bit on one message length in five, ignored signing randomness, a verifier that accepts trailing bytes, and a 256-byte context that is accepted.
+A harness that never fails proves little. The self-test adds a [deliberately wrong backend](scripts/faulty_adapter.mjs) and requires the suite to report each of eleven planted defects, and to blame only that backend. The defects include a flipped signature bit on one message length in five, ignored signing randomness, a verifier that accepts trailing bytes, and a 256-byte context that is accepted. A verifier that accepts everything must be caught by each kind of rejection probe, among them the element sweep, the other hash family, and another pre-hash function.
 
 ```sh
 npm run selftest
@@ -216,15 +234,17 @@ The executable receives one argument, the parameter set name, such as `SLH-DSA-S
 
 | `op` | Input fields | Answer |
 | ---- | ---- | ---- |
-| `keygen` | `seed` | `{pk, sk}` |
-| `sign` | `seed` or `sk`, `message`, `context`, optional `rnd`, `ph`, `interface` | `{pk, sk, sig}`. Return `null` for a context over 255 bytes or a secret key that the library refuses. |
+| `keygen` | optional `seed` | `{pk, sk}`. Return `null` for a seed that the library refuses. |
+| `sign` | `seed` or `sk`, `message`, `context`, optional `rnd` or `rng`, `ph`, `interface` | `{pk, sk, sig}`. Return `null` for a context over 255 bytes, or for a secret key or `rnd` that the library refuses. |
 | `verify` | `pk`, `sig`, `message`, `context`, optional `ph`, `interface` | JSON boolean for acceptance or rejection. |
 
 - **`seed`** is `SK.seed || SK.prf || PK.seed`, `3n` bytes. **`sk`** is the encoded secret key, `4n` bytes.
 - **`rnd`** is `n` bytes of signing randomness (`addrnd`). Without it, signing is deterministic.
+- **`rng: "library"`** asks for hedged signing with `addrnd` from the library's own random source, and `keygen` without a `seed` asks the library to draw the key seeds. Answer `{"unsupported": "reason"}` when the library has no random source of its own.
+- **Wrong lengths.** The suite sends a `seed` that is not `3n` bytes and `rnd` that is not `n` bytes. Pass them to the library and return `null` when it refuses. Answer `{"unsupported": "reason"}` when its interface cannot take another length.
 - **`ph`** names a pre-hash function and selects HashSLH-DSA: `SHA2-224`, `SHA2-256`, `SHA2-384`, `SHA2-512`, `SHA2-512/224`, `SHA2-512/256`, `SHA3-224`, `SHA3-256`, `SHA3-384`, `SHA3-512`, `SHAKE-128`, or `SHAKE-256`.
 - **`interface: "internal"`** selects `slh_sign_internal` and `slh_verify_internal`. `message` is then `M'`, and there is no `context`.
-- **Unsupported requests.** Answer `{"unsupported": "reason"}` for a `ph` or `interface` that the library lacks. The suite leaves that answer out of the comparison and counts it in the summary. Pure SLH-DSA requests must be answered.
+- **Unsupported requests.** Answer `{"unsupported": "reason"}` for a `ph` or `interface` that the library lacks. The suite leaves that answer out of the comparison and counts it in the summary. Other pure SLH-DSA requests must be answered.
 
 On an unexpected error, write diagnostics to stderr and exit nonzero. The suite then reruns each request of that batch alone and reports the ones that fail.
 
