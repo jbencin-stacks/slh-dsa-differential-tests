@@ -6,9 +6,9 @@ The suite checks that signing and verification are correct and interoperable. It
 
 ## Results
 
-**No deviations found.** In the default run on all twelve parameter sets, every implementation reproduced NIST's keys and signatures byte for byte, gave NIST's verdict on every verification vector, and agreed with the others on every fixed and generated case. A campaign of **6,800 more generated cases** across the twelve sets also found none. The self-test detects all eleven planted defects.
+**No deviations found.** In the default run on all twelve parameter sets, every implementation reproduced NIST's keys and signatures byte for byte, gave NIST's verdict on every verification vector, and agreed with the others on every fixed and generated case. Two rounds of campaigns, **23,800 more generated cases** across the twelve sets, also found none. The self-test detects all eleven planted defects.
 
-**Added after that run.** The `FIPS205-tr1` vectors, the element sweep, the targets at every hypertree layer, the further HashSLH-DSA and internal-interface probes, and the probes of library randomness, wrong-length inputs, and the other hash family are newer than the runs above. They pass on the six `f` sets with all seven backends, and the fixed checks alone pass on `SLH-DSA-SHA2-128s` and `SLH-DSA-SHAKE-256s`. TBD-RESULTS: a default run of all twelve sets with these checks.
+**Runs on record.** The default run passed on 2026-12-21 with every check described below, on all twelve sets and all seven backends (`npm test -- --seed 206`, 54 minutes on a 16-thread desktop CPU). The campaigns ran on 2026-12-19 (6,800 cases) and on 2026-12-21 (17,000 cases, with new seeds). See [Larger campaigns](#larger-campaigns).
 
 The run did surface differences in behavior that FIPS 205 leaves to the implementation. None of them changes a signature or a verdict on well-formed input.
 
@@ -72,7 +72,7 @@ npm run build
 npm test
 ```
 
-The default run checks every NIST vector, the fixed cases, and **4 generated cases per parameter set**. SLH-DSA signing is slow, and the `s` sets cost 10 to 20 times as much as the `f` sets. On a 16-thread desktop CPU, `npm test -- --set f --runs 0` takes about 5 minutes. The full run took about 24 minutes before the checks listed under [Results](#results) were added. TBD-TIMING: the full run with them. A single SHAKE signature of an `s` set takes seconds in every implementation tested.
+The default run checks every NIST vector, the fixed cases, and **4 generated cases per parameter set**. SLH-DSA signing is slow, and the `s` sets cost 10 to 20 times as much as the `f` sets. On a 16-thread desktop CPU, `npm test -- --set f --runs 0` takes about 5 minutes. The full run takes about 54 minutes. A single SHAKE signature of an `s` set takes seconds in every implementation tested.
 
 Select parameter sets with `--set`, which takes a full name or a part of one and may repeat. This example runs 200 repeatable cases for the two 128f sets.
 
@@ -187,13 +187,16 @@ npm run campaign -- --seed 205000000 --shards 10 --runs 100 --jobs 16
 npm run audit -- runs/205000000-10x100/completed.jsonl
 ```
 
-**Campaign on record.** Three campaigns ran on 2026-12-19 with all seven backends, sized by signing cost. Every shard passed, and the audit matched all 120 input digests. Each case compares three signatures across the implementations, 20,400 in total. The campaigns ran before the four further probes of HashSLH-DSA and internal-interface signatures were added.
+**Campaigns on record.** Six campaigns ran with all seven backends, sized by signing cost: three on 2026-12-19, and three with new seeds on 2026-12-21. Every shard passed, and the audits matched all 420 input digests. Each case compares three signatures across the implementations, 71,400 in total. The campaigns of 2026-12-19 ran before the four further probes of HashSLH-DSA and internal-interface signatures were added. Those of 2026-12-21 include them.
 
-| Parameter sets | Command arguments | Cases per set | Wall time, 16 threads |
-| ---- | ---- | ---- | ---- |
-| The six `f` sets | `--seed 205000000 --shards 10 --runs 100 --set f` | 1,000 | 68 minutes |
-| `128s`, SHA2 and SHAKE | `--seed 205100000 --shards 10 --runs 20 --set 128s` | 200 | 36 minutes |
-| `192s` and `256s`, SHA2 and SHAKE | `--seed 205200000 --shards 10 --runs 10 --set 192s --set 256s` | 100 | 61 minutes |
+| Date | Parameter sets | Command arguments | Cases per set | Wall time, 16 threads |
+| ---- | ---- | ---- | ---- | ---- |
+| 2026-12-19 | The six `f` sets | `--seed 205000000 --shards 10 --runs 100 --set f` | 1,000 | 68 minutes |
+| 2026-12-19 | `128s`, SHA2 and SHAKE | `--seed 205100000 --shards 10 --runs 20 --set 128s` | 200 | 36 minutes |
+| 2026-12-19 | `192s` and `256s`, SHA2 and SHAKE | `--seed 205200000 --shards 10 --runs 10 --set 192s --set 256s` | 100 | 61 minutes |
+| 2026-12-21 | The six `f` sets | `--seed 206000000 --shards 25 --runs 100 --set f` | 2,500 | 185 minutes |
+| 2026-12-21 | `128s`, SHA2 and SHAKE | `--seed 206100000 --shards 25 --runs 20 --set 128s` | 500 | 100 minutes |
+| 2026-12-21 | `192s` and `256s`, SHA2 and SHAKE | `--seed 206200000 --shards 25 --runs 10 --set 192s --set 256s` | 250 | 165 minutes |
 
 The `runs/` directory is not committed. The seeds reproduce the inputs.
 
